@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import https from "node:https";
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { writeFile, unlink, readFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, unlink, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, normalize } from "node:path";
 import { MEDIA_DIR } from "@/lib/guest/paths";
@@ -12,6 +12,7 @@ import { ensureKieReachableImages } from "@/lib/kieUpload";
 import { ensureR2, uploadBuffer } from "@/lib/storage";
 import { IMAGE_MODELS, validateAzureCustomSize } from "@/lib/modelConfig";
 import { getKieTokenForUser } from "@/lib/getKieToken";
+import { azureEndpoint, invalidAzureEndpoint } from "@/lib/azureEndpoint";
 import { getAzureKeyForUser } from "@/lib/getAzureKey";
 import { GUEST_USER_ID } from "@/lib/guestMode";
 import * as guestDb from "@/lib/guest/db";
@@ -38,6 +39,8 @@ function httpsPost(
     const req = https.request(
       {
         hostname: u.hostname,
+        minVersion: "TLSv1.2",
+        rejectUnauthorized: true,
         port:     u.port ? Number(u.port) : 443,
         path:     u.pathname + u.search,
         method:   "POST",
@@ -111,23 +114,25 @@ function fetchBuffer(url: string, maxRedirects = 5): Promise<Buffer> {
 async function curlMultipartPost(
   url:        string,
   authKey:    string,
-  images:     Array<{ buf: Buffer; mime: string; ext: string }>,
+  images:     Array<{ buf: Buffer; mime: string }>,
   textFields: Record<string, string>,
 ): Promise<{ ok: boolean; status: number; body: string }> {
+  if (/[\r\n]/.test(authKey)) throw new Error("Invalid Azure credential format.");
+  const directory = await mkdtemp(join(tmpdir(), "helios-azure-"));
+  const bodyPath = join(directory, "response.json");
   const tmpFiles: string[] = [];
-  const bodyPath = join(tmpdir(), `azure-resp-${Date.now()}.json`);
 
   try {
     for (const img of images) {
-      const p = join(tmpdir(), `azure-img-${Date.now()}-${Math.random().toString(36).slice(2)}.${img.ext}`);
+      const p = join(directory, `input-${tmpFiles.length}.${img.mime === "image/jpeg" ? "jpeg" : "png"}`);
       await writeFile(p, img.buf);
       tmpFiles.push(p);
     }
 
     const args = [
-      "-s", "-m", "600",
+      "--disable", "--proto", "=https", "--tlsv1.2", "-s", "-m", "600",
       "-X", "POST", url,
-      "-H", `Authorization: Bearer ${authKey}`,
+      "-H", "@-",
       "-o", bodyPath,
       "-w", "%{http_code}",
     ];
@@ -135,26 +140,22 @@ async function curlMultipartPost(
       args.push("-F", `image[]=@${tmpFiles[i]};type=${images[i].mime}`);
     }
     for (const [k, v] of Object.entries(textFields)) {
-      args.push("-F", `${k}=${v}`);
+      args.push("--form-string", `${k}=${v}`);
     }
 
-    console.log("[azure/edits/curl] args:", args.map((a) => (a.startsWith("Bearer ") ? "Bearer ***" : a)));
-
-    const runCurl = () => new Promise<{ statusStr: string; stderr: string; exitCode: number }>((resolve, reject) => {
+    const runCurl = () => new Promise<{ statusStr: string; exitCode: number }>((resolve, reject) => {
       let out = "";
-      let err = "";
-      const proc = spawn("curl", args);
+      const proc = spawn("curl", args, { stdio: ["pipe", "pipe", "ignore"] });
+      proc.on("error", () => reject(new Error("Unable to start Azure HTTPS transport.")));
+      proc.stdin.on("error", () => reject(new Error("Unable to provide Azure request headers.")));
       proc.stdout.on("data", (d: Buffer) => out += d.toString());
-      proc.stderr.on("data", (d: Buffer) => err += d.toString());
-      proc.on("close",  (code) => resolve({ statusStr: out.trim(), stderr: err, exitCode: code ?? -1 }));
-      proc.on("error",  (e) => reject(new Error(`curl spawn failed: ${e.message}`)));
+      proc.on("close", (code) => resolve({ statusStr: out.trim(), exitCode: code ?? -1 }));
+      proc.stdin.end(`Authorization: Bearer ${authKey}\n`);
     });
 
-    let statusStr: string = "", stderr: string = "", exitCode: number = -1;
+    let statusStr = "", exitCode = -1;
     for (let attempt = 1; attempt <= 3; attempt++) {
-      ({ statusStr, stderr, exitCode } = await runCurl());
-      console.log(`[azure/edits/curl] attempt ${attempt} exit code:`, exitCode);
-      if (stderr) console.log("[azure/edits/curl] stderr:", stderr);
+      ({ statusStr, exitCode } = await runCurl());
       if (exitCode !== 35) break; // 35 = SSL handshake failure — retry
       if (attempt < 3) await new Promise((r) => setTimeout(r, 1000 * attempt));
     }
@@ -166,10 +167,9 @@ async function curlMultipartPost(
 
     const status = parseInt(statusStr, 10) || 0;
     const body   = await readFile(bodyPath, "utf-8").catch(() => "");
-    console.log("[azure/edits/curl] status:", status, "body:", body.slice(0, 1000));
     return { ok: status >= 200 && status < 300, status, body };
   } finally {
-    for (const f of [...tmpFiles, bodyPath]) unlink(f).catch(() => {});
+    await rm(directory, { recursive: true, force: true });
   }
 }
 
@@ -303,8 +303,7 @@ export async function POST(req: NextRequest) {
   };
 
   if (debugOnly) {
-    const body = { model, prompt, imageUrls, aspectRatio, quality, azureQuality, azureResolution, azureCustomWidth, azureCustomHeight };
-    console.log("[DEBUG] generate payload:", JSON.stringify(body, null, 2));
+    console.log("[DEBUG] generate request", { imageCount: imageUrls.length });
     return NextResponse.json({ ok: true });
   }
 
@@ -312,6 +311,9 @@ export async function POST(req: NextRequest) {
 
   const cfg = IMAGE_MODELS.find((m) => m.id === model);
   if (!cfg) return NextResponse.json({ error: `Unknown model: ${model}` }, { status: 400 });
+
+  const base = azureBaseUrl && azureDeployment ? azureEndpoint(azureBaseUrl) : null;
+  if (azureDeployment && !base) return NextResponse.json({ error: invalidAzureEndpoint }, { status: 400 });
 
   let r2ImageUrls: string[] = [];
   try {
@@ -323,7 +325,7 @@ export async function POST(req: NextRequest) {
   const currentUserId = GUEST_USER_ID;
 
   // ── Azure Foundry branch ──────────────────────────────────────────────────────
-  if (azureBaseUrl && azureDeployment) {
+  if (base && azureDeployment) {
     const azureKey = (await getAzureKeyForUser()) ?? process.env.AZURE_API_KEY ?? null;
     if (!azureKey) return NextResponse.json({ error: "Azure API key is not configured. Add it in Settings." }, { status: 500 });
 
@@ -336,7 +338,6 @@ export async function POST(req: NextRequest) {
       ? `${azureCustomWidth}x${azureCustomHeight}`
       : (sizeMap[aspectRatio] ?? "1024x1024");
     const quality         = azureQuality || "medium";
-    const base            = azureBaseUrl.replace(/\/$/, "");
     const azureApiVersion = cfg.azureApiVersion ?? "2025-04-01-preview";
     const truncatedPrompt = prompt.slice(0, cfg.apiInput.promptMaxLength ?? 32000);
 
@@ -353,7 +354,7 @@ export async function POST(req: NextRequest) {
 
         if (hasRefImages) {
           // ── Image-to-image: multipart /images/edits via curl ─────────────
-          const azureUrl = `${base}/openai/deployments/${azureDeployment}/images/edits?api-version=${azureApiVersion}`;
+          const azureUrl = `${base}/openai/deployments/${encodeURIComponent(azureDeployment)}/images/edits?api-version=${azureApiVersion}`;
 
           const images = await Promise.all(
             r2ImageUrls.slice(0, cfg.maxImages).map(async (imgUrl) => {
@@ -361,7 +362,7 @@ export async function POST(req: NextRequest) {
               const raw  = imgUrl.split("?")[0].split(".").pop()?.toLowerCase() ?? "png";
               const ext  = raw === "jpg" ? "jpeg" : raw;
               const mime = ext === "jpeg" ? "image/jpeg" : "image/png";
-              return { buf, ext, mime };
+              return { buf, mime };
             }),
           );
 
@@ -377,7 +378,7 @@ export async function POST(req: NextRequest) {
           res = { ok: curl.ok, status: curl.status, text: () => Promise.resolve(curl.body) };
         } else {
           // ── Text-to-image: JSON /images/generations ────────────────────────
-          const azureUrl = `${base}/openai/deployments/${azureDeployment}/images/generations?api-version=${azureApiVersion}`;
+          const azureUrl = `${base}/openai/deployments/${encodeURIComponent(azureDeployment)}/images/generations?api-version=${azureApiVersion}`;
 
           const body: Record<string, unknown> = {
             prompt:             truncatedPrompt,
@@ -388,12 +389,6 @@ export async function POST(req: NextRequest) {
           };
           if (size && size !== "auto") body.size = size;
 
-          console.log("[azure/generations] request →", {
-            url:    azureUrl,
-            method: "POST",
-            body,
-          });
-
           res = await httpsPost(
             azureUrl,
             { "Content-Type": "application/json", Authorization: `Bearer ${azureKey}` },
@@ -402,7 +397,7 @@ export async function POST(req: NextRequest) {
         }
 
         const txt = await res.text();
-        console.log("[azure] raw response body:", txt.slice(0, 1000));
+        console.log("[azure] upstream status", res.status);
         if (!res.ok) {
           let displayError = `Azure error ${res.status}`;
           try {
@@ -437,7 +432,7 @@ export async function POST(req: NextRequest) {
         });
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : String(e);
-        console.error("[azure] background error:", msg, e);
+        console.error("[azure] HTTPS job failed");
         jobStore.set(azureTaskId, { status: "error", error: msg });
       }
     })();
