@@ -60,15 +60,9 @@ Delete that folder to reset the app.
 
 ## Desktop architecture map · EauDoon fork
 
-Open **Architecture map** in the sidebar when running this fork, or open
-[`public/architecture.html`](public/architecture.html) from a local checkout in a browser.
-On GitHub, use **Download raw file** on that file and open the saved HTML. It works
-offline without a provider account. The upstream download above provides the upstream app.
+In this fork, choose **Architecture map** in the sidebar or open [the HTML map](public/architecture.html) from a checkout. On GitHub, choose **Download raw file** and open it locally. No account needed. The release above is the upstream app.
 
-Follow an image job across the provider boundary, trace a saved canvas into SQLite,
-or see how a workflow becomes a portable ZIP. Select a component to read its source
-and connections or inspect the matching local JSON response. Drag the map or focus it
-and use the arrow keys. The source index below the map also works with JavaScript off.
+Trace an image request to its provider, a canvas to SQLite, or a workflow to a ZIP. Select a component for its source and connections. The source index works without JavaScript.
 
 # 📸 Screenshots
 ## ✨ Simple Image & Video Generation
