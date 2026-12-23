@@ -2,6 +2,7 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest } from "next/server";
 import { getKieToken } from "@/lib/getKieToken";
+import { azureEndpoint, invalidAzureEndpoint } from "@/lib/azureEndpoint";
 import { getAzureToken } from "@/lib/getAzureKey";
 
 interface Message {
@@ -51,6 +52,8 @@ export async function POST(req: NextRequest) {
 
   // ── Azure Auto (model-router) ──────────────────────────────────────────────
   if (model === "azure-auto") {
+    const endpoint = azureEndpoint(body.azureEndpoint);
+    if (!endpoint) return Response.json({ error: invalidAzureEndpoint }, { status: 400 });
     const azureKey = await getAzureToken(req);
     if (!azureKey) {
       return new Response(
@@ -58,24 +61,13 @@ export async function POST(req: NextRequest) {
         { status: 401, headers: { "Content-Type": "application/json" } }
       );
     }
-    // Normalise: strip trailing slashes and any /openai suffix users may have pasted
-    const endpoint = (body.azureEndpoint ?? "")
-      .trim()
-      .replace(/\/+$/, "")
-      .replace(/\/openai$/i, "");
     const deployment  = (body.azureDeployment || "auto-model").trim();
     const modelName   = (body.azureModelName  || "model-router").trim();
-    if (!endpoint) {
-      return new Response(
-        JSON.stringify({ error: "Azure base URL not configured. Add it in Settings → API Keys." }),
-        { status: 400, headers: { "Content-Type": "application/json" } }
-      );
-    }
-    const url = `${endpoint}/openai/deployments/${deployment}/chat/completions?api-version=${AZURE_API_VERSION}`;
-    console.log("[azure-auto] POST", url.replace(/api-version=.*/, "api-version=…"));
+    const url = `${endpoint}/openai/deployments/${encodeURIComponent(deployment)}/chat/completions?api-version=${AZURE_API_VERSION}`;
     const upstream = await fetch(url, {
       method: "POST",
       cache: "no-store",
+      redirect: "error",
       headers: { "api-key": azureKey, "Content-Type": "application/json" },
       body: JSON.stringify({
         model: modelName,
@@ -87,20 +79,12 @@ export async function POST(req: NextRequest) {
         frequency_penalty: 0,
         presence_penalty: 0,
       }),
-    });
+    }).catch(() => null);
+    if (!upstream) return Response.json({ error: "Azure HTTPS request failed." }, { status: 502 });
     if (!upstream.ok) {
-      const errText = await upstream.text();
-      // Extract human-readable message from Azure error envelope
-      let errorMsg = errText;
-      try {
-        const parsed = JSON.parse(errText);
-        errorMsg = parsed?.error?.message ?? parsed?.message ?? errText;
-      } catch { /* use raw text */ }
-      console.error("[azure-auto] upstream error", upstream.status, errorMsg);
-      return new Response(
-        JSON.stringify({ error: `Azure ${upstream.status}: ${errorMsg}` }),
-        { status: upstream.status, headers: { "Content-Type": "application/json" } }
-      );
+      await upstream.body?.cancel();
+      console.error("[azure-auto] upstream status", upstream.status);
+      return Response.json({ error: `Azure returned HTTP ${upstream.status}.` }, { status: upstream.status });
     }
     return new Response(upstream.body, {
       headers: {
